@@ -2,7 +2,7 @@
  * Runtime recovery policy — what becomes of a ledger entry after anything
  * disturbed it (a gateway restart, a lost response, a process death).
  *
- * Decisions (psycheros-hermes-bridge-notes.md design anchors):
+ * Decisions (project design anchors, locked 2026-12-01/06):
  *  - entry WITH a run id: never resubmitted. Poll once and classify:
  *      terminal        -> settled (pending_steer surfaced for caller replay)
  *      queued/running  -> active (keep watching)

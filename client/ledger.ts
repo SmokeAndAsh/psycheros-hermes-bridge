@@ -1,7 +1,7 @@
 /**
  * The bridge's own idempotency ledger — the client half of POST /v1/runs recovery.
  *
- * Design anchors (psycheros-hermes-bridge-notes.md, locked 2026-12-01/06):
+ * Design anchors (locked 2026-12-01/06; full rationale in the project docs):
  *  - ALWAYS key a run; persist key + payload BEFORE submit.
  *  - A lost response is recovered by resubmitting the SAME key + SAME payload;
  *    new work = new key.

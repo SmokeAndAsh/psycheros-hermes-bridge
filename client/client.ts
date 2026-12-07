@@ -2,8 +2,9 @@
  * HermesApiClient — the HTTP client layer of the psycheros-hermes-bridge.
  *
  * MUST stay free of Psycheros internals (three-layer design; see README).
- * Contracts: ~/.hermes/psycheros-hermes-bridge-notes.md. Pinned Hermes
- * 0.23.1 @ 3b4215785882; verified + live-probed 2026-12-06.
+ * Contracts verified against the installed Hermes source (pinned Hermes 0.23.1
+ * @ 3b4215785882) and live-probed 2026-12-06; executable contract fixtures
+ * live in tests/fixtures.ts.
  *
  * Wire surface in this layer (verified contracts only):
  *   GET  /v1/capabilities                       discovery (cached)

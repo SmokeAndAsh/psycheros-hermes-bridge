@@ -1,9 +1,9 @@
 /**
  * Wire types for the Hermes API server — the psycheros-hermes-bridge client layer.
  *
- * Source of truth: ~/.hermes/psycheros-hermes-bridge-notes.md (file:line refs into
- * the installed Hermes tree). Pinned: Hermes 0.23.1 @ 3b4215785882; live-probed
- * 2026-12-06 (authoritative capabilities snapshot is in tests/fixtures.ts).
+ * Source of truth: the verified contract work committed in this repository
+ * (executable fixtures live in tests/fixtures.ts). Pinned: Hermes 0.23.1
+ * @ 3b4215785882; live-probed 2026-12-06.
  *
  * Rules:
  *  - Fields verified from source/docs/live probe get named types. Everything
