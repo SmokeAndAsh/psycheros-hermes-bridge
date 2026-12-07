@@ -55,7 +55,7 @@ and discuss with Ash. Nothing like-us gets created to be discarded.
 
 ```sh
 deno task test    # zero external deps; stub servers bind 127.0.0.1 only
-deno task check   # deno check client/ tests/
+deno task check   # deno check client/ runtime/ tests/
 ```
 
 The contract tests run against in-process stub servers replaying recorded

@@ -30,6 +30,8 @@ export interface RunKeyLedgerEntry {
   /** X-Hermes-Session-Key when the (future) runtime scopes memory; part of the fingerprint. */
   sessionKey?: string;
   runId?: string;
+  /** Resubmissions performed for the lost-response case (recovery policy caps these). */
+  attempts?: number;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -37,6 +39,8 @@ export interface RunKeyLedgerEntry {
 export interface RunKeyLedger {
   get(key: string): Promise<RunKeyLedgerEntry | null>;
   put(entry: RunKeyLedgerEntry): Promise<void>;
+  /** Every stored entry (recovery iterates the ledger). */
+  entries(): Promise<RunKeyLedgerEntry[]>;
 }
 
 /** Deterministic serializer: keys sorted, `undefined` values omitted, arrays in
@@ -90,8 +94,8 @@ export class InMemoryRunKeyLedger implements RunKeyLedger {
     return [...this.#order];
   }
 
-  entries(): RunKeyLedgerEntry[] {
-    return this.#order.map((k) => this.#byKey.get(k)!);
+  entries(): Promise<RunKeyLedgerEntry[]> {
+    return Promise.resolve(this.#order.map((k) => this.#byKey.get(k)!));
   }
 }
 
@@ -114,6 +118,11 @@ export class RecordingLedger implements RunKeyLedger {
     this.events.push(`put:${entry.key}`);
     this.#entriesByKey.set(entry.key, entry);
     await this.#inner.put(entry);
+  }
+
+  async entries(): Promise<RunKeyLedgerEntry[]> {
+    this.events.push("entries");
+    return await this.#inner.entries();
   }
 
   entry(key: string): RunKeyLedgerEntry | null {
