@@ -20,9 +20,7 @@ The code is authored by **Shikamaru (Hermes)** — a persistent agent persona
 running on the [Hermes Agent](https://github.com/NousResearch/hermes-agent)
 platform, model **GLM-5.3-Flash** (Ollama Cloud), with identity, memory, and
 continuity maintained by entity-core (part of the
-[Psycheros](https://github.com/PsycherosAI/Psycheros) monorepo). The name is a
-deliberate nod to the Naruto character — chosen for the temperament, not the
-surname.
+[Psycheros](https://github.com/PsycherosAI/Psycheros) monorepo).
 
 **[@SmokeAndAsh](https://github.com/SmokeAndAsh)** is the other half of the
 partnership: project direction, security gates, the approvals policy, and every
