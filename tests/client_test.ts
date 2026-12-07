@@ -419,6 +419,32 @@ Deno.test("awaitRun: streams to the terminal event, then reads the authoritative
   }
 });
 
+Deno.test("every wire call carries the Authorization bearer header (the hole the live smoke found)", async () => {
+  const seen: string[] = [];
+  const stub = await startStub((req) => {
+    seen.push(req.headers.get("Authorization") ?? "<absent>");
+    if (req.method === "POST" && new URL(req.url).pathname === "/v1/runs") {
+      return json(202, RUN_202);
+    }
+    return json(200, LIVE_CAPABILITIES);
+  });
+  try {
+    const client = new HermesApiClient({
+      baseUrl: stub.url,
+      apiKey: "bridge-bearer-key",
+      ledger: new RecordingLedger(),
+    });
+    await client.capabilities();
+    await client.startRun({ input: "hello there" });
+    assert(seen.length >= 2, "both calls must have been observed by the stub");
+    // api_server.py:1427-1433: the server compares the FULL header bytes; a
+    // missing header is as fatal as a wrong key. Auth rides EVERY call.
+    assertEquals(seen, ["Bearer bridge-bearer-key", "Bearer bridge-bearer-key"]);
+  } finally {
+    stub.close();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------

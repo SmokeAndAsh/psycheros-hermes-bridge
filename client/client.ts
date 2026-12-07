@@ -164,12 +164,14 @@ export class HermesApiClient {
   ): Promise<{ status: number; headers: Headers; json: unknown }> {
     let response: Response;
     try {
-      const headers = opts.body === undefined
-        ? { ...opts.headers }
-        : { "Content-Type": "application/json", ...opts.headers };
+      // EVERY wire call carries the bearer (profile key on /p/<profile>/ paths is
+      // the server contract; an unauthenticated call 401s gateway_auth_failed).
       response = await this.#fetch(`${this.baseUrl}${path}`, {
         method,
-        headers,
+        headers: this.#headers({
+          ...(opts.body === undefined ? {} : { "Content-Type": "application/json" }),
+          ...opts.headers,
+        }),
         body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
       });
     } catch (err) {
