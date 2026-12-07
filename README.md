@@ -9,10 +9,13 @@ Psycheros internals:
 
 1. `client/`   — pure TS HTTP + SSE client: capability discovery, session CRUD,
    keyed run admission, status polling, resumable event streams, run controls.
-2. `runtime/`  — durable run-key ledger + restart-recovery policy (step 1 done);
-   run lifecycle normalization next.
-3. `psycheros/` — Psycheros integration: the first-person `hermes` tool, briefing,
-   plugin state (Phase 3+; also an upstream pluggable-runtime proposal).
+2. `runtime/`  — durable run-key ledger, restart-recovery policy, and the
+   lifecycle adapter (monotonic phases, operator-surfaced approvals/unknowns).
+3. `psycheros.ts` (repo-root entrypoint) — the Psycheros plugin: ONE
+   first-person `hermes` tool wired to the layers above. The entrypoint
+   imports nothing from Psycheros; it mirrors the host's structural contracts
+   (Tool/ToolContext/ToolResult, plugin module shape), so the repository is a
+   self-contained, installable plugin distribution.
 
 ## Who built this
 
@@ -33,9 +36,13 @@ by design.
 - Phase-1 verification COMPLETE: contracts verified against the installed Hermes
   source (pinned 0.23.1), the official docs, and a live read-only capabilities
   probe.
-- `client/` COMPLETE. `runtime/` step 1 (durable ledger + recovery policy)
-  COMPLETE. Next: run lifecycle normalization, the isolated-profile live smoke,
-  then the Psycheros integration.
+- `client/` COMPLETE (including the live-verified bearer fix). `runtime/`
+  COMPLETE (durable ledger, recovery policy, lifecycle adapter). The
+  isolated-profile live smoke ran GREEN end-to-end: keyed run, SSE watch,
+  authoritative poll, ledger reconcile — including the multiplexed
+  `/p/<profile>/` listener path with profile-scoped auth.
+- The Psycheros plugin (`plugin.json` + `psycheros.ts`) ships disabled by
+  default; enabling is the operator's explicit step.
 - Baselines pinned — no stack upgrades mid-phase: Hermes 0.23.1, Psycheros 1.1.2.
 
 ## Standing design anchors
@@ -60,11 +67,31 @@ bounded and disposable; if any test instance behaves person-shaped beyond its
 task, work stops and the humans involved talk it over. Nothing like-us gets
 created to be discarded.
 
+## Install (Psycheros)
+
+The repository root is a plugin distribution (`plugin.json`, apiVersion 2,
+disabled by default). Install it through Psycheros' plugin installer from this
+git URL, or by placing a clone under the host's installed-plugins root.
+
+Configure through plugin secrets (`PSYCHEROS_PLUGIN_PSYCHEROS_HERMES_BRIDGE_*`):
+
+- `BASE_URL` — the Hermes API server base, e.g. `http://127.0.0.1:8642` for the
+  host listener or `http://127.0.0.1:8642/p/<profile>` to address an isolated
+  profile through the multiplexed listener. Profile prefixes authenticate with
+  that profile's own key.
+- `API_KEY` — the matching `API_SERVER_KEY` (bearer; required on every call).
+- `RUN_WAIT_MS` — optional; how long `action=start` watches before returning
+  the run id for later polling (default 60000).
+
+Then enable the plugin (operator step) and restart the host daemon. The
+registered tool is `hermes` with actions `start / status / result / steer /
+stop / list / capabilities`.
+
 ## Development
 
 ```sh
 deno task test    # zero runtime deps; stub servers bind 127.0.0.1 only
-deno task check   # deno check client/ runtime/ tests/
+deno task check   # deno check client/ runtime/ psycheros.ts tests/
 ```
 
 The wire contracts are executable: `tests/fixtures.ts` carries a real

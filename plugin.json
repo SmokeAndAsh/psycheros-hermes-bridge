@@ -1,0 +1,11 @@
+{
+  "id": "psycheros-hermes-bridge",
+  "name": "Psycheros Hermes Bridge",
+  "version": "0.1.0",
+  "apiVersion": 2,
+  "description": "A first-person working-session bridge to my Hermes embodiment: one `hermes` tool for keyed, reconciled runs against a Hermes API server. Runs bind only to sessions this bridge created, approvals and unknown states surface to my operator, credentials live in plugin secrets, and entity-core stays the only memory pipeline.",
+  "enabled": false,
+  "entrypoints": {
+    "psycheros": "./psycheros.ts"
+  }
+}

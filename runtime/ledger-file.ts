@@ -1,3 +1,5 @@
+// deno-lint-ignore-file require-await
+
 /**
  * The durable run-key ledger — JSON file, written atomically (tmp + rename,
  * 0600 perms, mirroring the server's own ledger-writability discipline).

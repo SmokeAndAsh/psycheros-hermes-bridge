@@ -1,0 +1,475 @@
+/**
+ * The Psycheros entrypoint of the psycheros-hermes-bridge — Phase 3 (minimal).
+ *
+ * Registers ONE first-person tool, `hermes`, through which I hand bounded
+ * working-session tasks to my Hermes embodiment: start, check status, read
+ * results, steer, stop, list, and discover capabilities. Design anchors
+ * (project notes, locked 2026-12-01/06) are enforced as CODE:
+ *   - every run is keyed: the client mints the Idempotency-Key and persists
+ *     key + payload in a durable ledger BEFORE submitting;
+ *   - lost responses recover by resubmitting the SAME key + payload (the
+ *     server replays the original run) — never a new key for "maybe sent";
+ *   - approvals and unknown states are surfaced to my OPERATOR with the
+ *     exact request_id / admission_id + execution_generation; this tool
+ *     never self-approves and never acknowledges unknowns;
+ *   - one run at a time (the bridge's own single-run semaphore);
+ *   - credentials come from plugin secrets only (never hardcoded);
+ *   - this plugin writes NO memory anywhere — entity-core stays canonical.
+ *
+ * Structure-only integration: this file imports NOTHING from Psycheros.
+ * The shapes it implements mirror the host's own contracts —
+ *   Tool/ToolContext: packages/psycheros/src/tools/types.ts:20-89,
+ *   ToolResult:       packages/psycheros/src/types.ts:131-142,
+ *   PluginModule:     packages/psycheros/src/plugins/plugin-manager.ts:642-651
+ *   (module.tools, module.start(services), module.stop(services)).
+ * Verified against Psycheros 1.1.2 @ 271a4cf.
+ */
+
+import { HermesApiClient } from "./client/client.ts";
+import { HermesApiError } from "./client/errors.ts";
+import { watchRun } from "./runtime/lifecycle.ts";
+import { FileRunKeyLedger } from "./runtime/ledger-file.ts";
+import { reconcileLedger } from "./runtime/recovery.ts";
+import type { BridgeRunView } from "./runtime/lifecycle.ts";
+import type { RunStatusObject } from "./client/types.ts";
+
+// ---------------------------------------------------------------------------
+// Structural mirrors of the host's types (imports stay out; the host
+// duck-types the module and the tool results).
+// ---------------------------------------------------------------------------
+
+/** packages/psycheros/src/types.ts:119-126. */
+interface HostToolDefinition {
+  type: "function";
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  };
+}
+
+/** packages/psycheros/src/types.ts:131-142. */
+interface HostToolResult {
+  toolCallId: string;
+  content: string;
+  isError?: boolean;
+}
+
+/** packages/psycheros/src/tools/types.ts:20-29 (the fields this tool uses). */
+interface HostToolContext {
+  toolCallId: string;
+  conversationId: string;
+}
+
+/** packages/psycheros/src/plugins/plugin-manager.ts:84-118 (this tool's use). */
+interface HostPluginServices {
+  statePath: string;
+  dataRoot: string;
+  env: { get(name: string): string | undefined };
+}
+
+const PLUGIN_ENV_PREFIX = "PSYCHEROS_PLUGIN_PSYCHEROS_HERMES_BRIDGE_";
+const ENV_BASE_URL = PLUGIN_ENV_PREFIX + "BASE_URL";
+const ENV_API_KEY = PLUGIN_ENV_PREFIX + "API_KEY";
+const ENV_RUN_WAIT_MS = PLUGIN_ENV_PREFIX + "RUN_WAIT_MS";
+const DEFAULT_RUN_WAIT_MS = 60_000;
+const OUTPUT_CAP = 4_000;
+const STATE_FILE = "hermes-sessions.json";
+const LEDGER_FILE = "run-key-ledger.json";
+
+// ---------------------------------------------------------------------------
+// Module state — one bridge client, one durable ledger, one semaphore.
+// ---------------------------------------------------------------------------
+
+interface ConversationBinding {
+  sessionId: string;
+  lastRunId?: string;
+}
+
+const bindings = new Map<string, ConversationBinding>();
+let statePath: string | null = null;
+let pluginEnv: { get(name: string): string | undefined } | null = null;
+let client: HermesApiClient | null = null;
+let ledger: FileRunKeyLedger | null = null;
+/** Run id while a watch is active — the single-run semaphore. */
+let activeRunId: string | null = null;
+
+function envMs(raw: string | undefined): number {
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 500 ? parsed : DEFAULT_RUN_WAIT_MS;
+}
+
+async function loadBindings(): Promise<void> {
+  if (!statePath) return;
+  try {
+    const raw = JSON.parse(await Deno.readTextFile(`${statePath}/${STATE_FILE}`)) as {
+      bindings?: Record<string, ConversationBinding>;
+    };
+    for (const [conversationId, binding] of Object.entries(raw.bindings ?? {})) {
+      if (typeof binding?.sessionId === "string") bindings.set(conversationId, binding);
+    }
+  } catch {
+    // absent or unreadable state — start fresh; durable run recovery lives
+    // in the ledger, not this convenience map
+  }
+}
+
+async function persistBindings(): Promise<void> {
+  if (!statePath) return;
+  const payload = JSON.stringify({ bindings: Object.fromEntries(bindings) }, null, 2) + "\n";
+  await Deno.writeTextFile(`${statePath}/${STATE_FILE}`, payload);
+}
+
+/** Deterministic, session-id-safe name for a conversation. */
+function sessionIdFor(conversationId: string): string {
+  const slug = conversationId
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 24) || "conv";
+  let hash = 0;
+  for (let i = 0; i < conversationId.length; i++) {
+    hash = (hash * 131 + conversationId.charCodeAt(i)) >>> 0;
+  }
+  return `bridge-${slug}-${hash.toString(16).padStart(8, "0").slice(0, 8)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Run formatting — operator-safe, replay-duty aware.
+// ---------------------------------------------------------------------------
+
+function fmtRun(status: RunStatusObject): string {
+  const lines: string[] = [`run ${status.run_id} — status: ${status.status}`];
+  switch (status.status) {
+    case "completed": {
+      const output = (status.output ?? "(no output)").slice(0, OUTPUT_CAP);
+      lines.push(`output: ${output}`);
+      if (status.usage) {
+        lines.push(
+          `tokens: ${status.usage.input_tokens ?? "?"} in / ${
+            status.usage.output_tokens ?? "?"
+          } out`,
+        );
+      }
+      if (
+        typeof status.pending_steer === "string" && status.pending_steer.length > 0
+      ) {
+        lines.push(
+          `REPLAY DUTY: this run finished with undelivered steering text ("${status.pending_steer}") — send it as the next task on session ${
+            status.session_id ?? "the same session"
+          }.`,
+        );
+      }
+      break;
+    }
+    case "waiting_for_approval":
+      lines.push(
+        "this run is parked waiting for MY OPERATOR's approval. Choices are once/deny on the exact request, resolved through the operator-facing UI — I never self-approve. Poll with action=status to see whether it moved.",
+      );
+      if (status.approval) {
+        lines.push(
+          `parked approval: ${JSON.stringify(status.approval).slice(0, 800)}`,
+        );
+      }
+      break;
+    case "unknown":
+      lines.push(
+        `unknown state (lost owner epoch): admission_id=${
+          status.admission_id ?? "?"
+        } execution_generation=${
+          status.execution_generation ?? "?"
+        }. Resolving it is a deliberate operator compare-and-set with EXACTLY that pair — I do not resubmit, and I do not acknowledge unknowns myself.`,
+      );
+      break;
+    case "failed":
+      lines.push(`error: ${status.error ?? "(none reported)"}`);
+      break;
+    default:
+      // queued/running/stopping — interim
+      lines.push("still in flight; poll with action=status or action=result.");
+  }
+  if (status.session_id) lines.push(`session: ${status.session_id}`);
+  return lines.join("\n");
+}
+
+function notConfiguredText(): string {
+  return [
+    "my Hermes bridge isn't configured yet — my operator sets BASE_URL and",
+    `API_KEY in the plugin secrets (${ENV_BASE_URL.replace("BASE_URL", "*")}).`,
+    "Until then I can't hand work to my Hermes embodiment.",
+  ].join(" ");
+}
+
+function interimText(runId: string, sessionId: string, phase: string): string {
+  return [
+    `run ${runId} is in flight (${phase}) on session ${sessionId}.`,
+    `It keeps running without me — poll action=status runId=${runId} (or action=result) for the outcome.`,
+    "The run is keyed: whatever happens, the ledger can reconcile it later with action=status and no run id.",
+  ].join(" ");
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+
+async function ensureSession(
+  conversationId: string,
+  requestedSessionId?: string,
+): Promise<string> {
+  const binding = bindings.get(conversationId);
+  if (
+    requestedSessionId !== undefined && requestedSessionId !== binding?.sessionId
+  ) {
+    bindings.set(conversationId, {
+      sessionId: requestedSessionId,
+      lastRunId: binding?.lastRunId,
+    });
+    await persistBindings();
+    return requestedSessionId;
+  }
+  if (binding) return binding.sessionId;
+
+  const sessionId = sessionIdFor(conversationId);
+  try {
+    await client!.createSession({ id: sessionId, title: "bridge working session" });
+  } catch (err) {
+    // 409 = the id already exists (live row or retired-id fence): adopt it.
+    // Everything else is a real refusal.
+    if (!(err instanceof HermesApiError) || err.status !== 409) throw err;
+  }
+  bindings.set(conversationId, { sessionId });
+  await persistBindings();
+  return sessionId;
+}
+
+/** Phases whose view carries an authoritative status object to format. */
+const STATUS_BEARING_PHASES = new Set(["settled", "waiting-for-approval", "unknown-state"]);
+
+const HERMES_ACTIONS = [
+  "start",
+  "status",
+  "result",
+  "steer",
+  "stop",
+  "list",
+  "capabilities",
+] as const;
+
+const hermesTool = {
+  definition: {
+    type: "function",
+    function: {
+      name: "hermes",
+      description: "I reach my Hermes embodiment for bounded working-session computer work. " +
+        "action=start submits a task to my Hermes runtime (keyed, reconciled; waits briefly, else returns the run id); " +
+        "action=status checks a run (or reconciles the whole run-key ledger when no run id is given); " +
+        "action=result reads a settled run's output; action=steer adds input to a running task; " +
+        "action=stop interrupts one; action=list lists my bridge's recent sessions; " +
+        "action=capabilities reports what my Hermes install offers. " +
+        "Approvals and unknown states come back addressed to my operator — I never self-approve or resolve unknowns, and I never re-key work that already left home.",
+      parameters: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: [...HERMES_ACTIONS],
+            description: "what I want from my Hermes embodiment right now",
+          },
+          task: {
+            type: "string",
+            description: "for action=start: the bounded working-session task, stated plainly",
+          },
+          runId: {
+            type: "string",
+            description: "for run-scoped actions (status/result/steer/stop): the run id",
+          },
+          text: {
+            type: "string",
+            description: "for action=steer: the input to deliver to the running task",
+          },
+          sessionId: {
+            type: "string",
+            description:
+              "optional, for action=start: continue an existing bridge session instead of this conversation's default",
+          },
+        },
+        required: ["action"],
+      },
+    },
+  },
+  execute: async (
+    args: Record<string, unknown>,
+    ctx: HostToolContext,
+  ): Promise<HostToolResult> => {
+    const action = String(args.action ?? "");
+    const finish = (content: string, isError = false): HostToolResult => ({
+      toolCallId: ctx.toolCallId,
+      content,
+      ...(isError ? { isError } : {}),
+    });
+    if (!HERMES_ACTIONS.includes(action as (typeof HERMES_ACTIONS)[number])) {
+      return finish(`unsupported action "${action}"`, true);
+    }
+    if (action === "capabilities") {
+      if (!client) return finish(notConfiguredText());
+      const caps = await client.capabilities();
+      return finish(
+        [
+          "my Hermes install offers:",
+          `- auth: ${caps.auth.type}, required: ${caps.auth.required}`,
+          `- durable idempotency: ${JSON.stringify(caps.features.runs_idempotency)}`,
+          `- unknown-state resolution: ${caps.features.run_unknown_resolution}`,
+          `- endpoints: ${Object.keys(caps.endpoints).length}`,
+        ].join("\n"),
+      );
+    }
+    if (action === "list") {
+      if (!client) return finish(notConfiguredText());
+      const listed = await client.listSessions({ limit: 10 });
+      return finish(
+        `recent sessions on my Hermes runtime:\n${JSON.stringify(listed).slice(0, OUTPUT_CAP)}`,
+      );
+    }
+    if (action === "start") {
+      if (!client || !ledger) return finish(notConfiguredText());
+      const task = args.task;
+      if (typeof task !== "string" || task.trim() === "") {
+        return finish(
+          "action=start needs a task — a plain statement of the bounded work.",
+          true,
+        );
+      }
+      if (activeRunId !== null) {
+        return finish(
+          `a run is already in flight (${activeRunId}) — my bridge keeps ONE run at a time. Check it with action=status runId=${activeRunId}, or stop it with action=stop.`,
+        );
+      }
+      const sessionId = await ensureSession(
+        ctx.conversationId,
+        typeof args.sessionId === "string" && args.sessionId.trim() !== ""
+          ? args.sessionId
+          : undefined,
+      );
+      const admission = await client.startRun({ sessionId, input: task });
+      bindings.set(ctx.conversationId, {
+        sessionId,
+        lastRunId: admission.runId,
+      });
+      await persistBindings();
+
+      activeRunId = admission.runId;
+      try {
+        let view: BridgeRunView | undefined;
+        for await (
+          const snap of watchRun(client, admission.runId, {
+            signal: AbortSignal.timeout(envMs(pluginEnv?.get(ENV_RUN_WAIT_MS))),
+          })
+        ) {
+          view = snap;
+        }
+        if (view && view.status && STATUS_BEARING_PHASES.has(view.phase)) {
+          return finish(fmtRun(view.status));
+        }
+        return finish(
+          interimText(admission.runId, sessionId, view?.phase ?? "submitted"),
+        );
+      } catch (_err) {
+        // The bounded watch gave up (abort/transport); the run itself
+        // continues server-side and the ledger holds the exact key + run id.
+        return finish(interimText(admission.runId, sessionId, "watch-timeout"));
+      } finally {
+        activeRunId = null;
+      }
+    }
+
+    // run-scoped + reconcile actions
+    if (!client) return finish(notConfiguredText());
+    if (action === "status") {
+      const runId = typeof args.runId === "string" ? args.runId : undefined;
+      if (runId === undefined) {
+        if (!ledger) return finish(notConfiguredText());
+        const outcomes = await reconcileLedger(client, ledger);
+        if (outcomes.length === 0) {
+          return finish(
+            "my run-key ledger is empty — no bridge runs to reconcile.",
+          );
+        }
+        return finish(
+          "run-key ledger reconciliation:\n" +
+            outcomes.map((o) =>
+              `key=${o.key.slice(0, 8)}… kind=${o.kind}${o.resubmitted ? " (recovered)" : ""}${
+                o.status ? ` status=${o.status.status}` : ""
+              }${o.note ? `\n  note: ${o.note}` : ""}`
+            ).join("\n"),
+        );
+      }
+      return finish(fmtRun(await client.getRun(runId)));
+    }
+    if (action === "result") {
+      const runId = args.runId;
+      if (typeof runId !== "string" || runId.trim() === "") {
+        return finish("action=result needs runId.", true);
+      }
+      return finish(fmtRun(await client.getRun(runId)));
+    }
+    if (action === "steer") {
+      const runId = args.runId;
+      const text = args.text;
+      if (typeof runId !== "string" || runId.trim() === "") {
+        return finish("action=steer needs runId.", true);
+      }
+      if (typeof text !== "string" || text.trim() === "") {
+        return finish("action=steer needs text.", true);
+      }
+      const ack = await client.steer(runId, text);
+      return finish(
+        `steer ${ack.accepted ? "queued" : "refused"} on run ${ack.run_id}${
+          ack.accepted
+            ? " — lands at the next tool boundary; undelivered text returns as pending_steer."
+            : "."
+        }`,
+      );
+    }
+    if (action === "stop") {
+      const runId = args.runId;
+      if (typeof runId !== "string" || runId.trim() === "") {
+        return finish("action=stop needs runId.", true);
+      }
+      const stopped = await client.stopRun(runId) as Record<string, unknown>;
+      return finish(
+        `stop acknowledged: run ${runId} is now ${String(stopped.status ?? "stopping")}.`,
+      );
+    }
+    return finish(`unreachable: unknown action ${action}`, true);
+  },
+};
+
+// host module surface --------------------------------------------------------
+
+export default {
+  tools: [hermesTool],
+  async start(services: HostPluginServices): Promise<void> {
+    statePath = services.statePath;
+    pluginEnv = services.env;
+    const baseUrl = services.env.get(ENV_BASE_URL)?.trim() ?? "";
+    const apiKey = services.env.get(ENV_API_KEY)?.trim() ?? "";
+    await Deno.mkdir(statePath, { recursive: true }).catch(() => {});
+    await loadBindings();
+    if (baseUrl === "" || apiKey === "") {
+      client = null;
+      ledger = null;
+      return; // tool stays registered and answers honestly until configured
+    }
+    ledger = new FileRunKeyLedger(`${statePath}/${LEDGER_FILE}`);
+    client = new HermesApiClient({ baseUrl, apiKey, ledger });
+  },
+  stop(): void {
+    if (ledger) {
+      ledger[Symbol.dispose]();
+      ledger = null;
+    }
+    client = null;
+    pluginEnv = null;
+    bindings.clear();
+  },
+};

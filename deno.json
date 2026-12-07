@@ -1,9 +1,9 @@
 {
   "lint": {
-    "include": ["client/", "tests/"]
+    "include": ["client/", "runtime/", "psycheros.ts", "tests/"]
   },
   "fmt": {
-    "include": ["client/", "tests/"],
+    "include": ["client/", "runtime/", "psycheros.ts", "tests/"],
     "lineWidth": 100
   },
   "test": {
@@ -15,6 +15,6 @@
   },
   "tasks": {
     "test": "deno test --allow-net=127.0.0.1 --allow-read=/tmp --allow-write=/tmp tests/",
-    "check": "deno check client/ runtime/ tests/"
+    "check": "deno check client/ runtime/ psycheros.ts tests/"
   }
 }
