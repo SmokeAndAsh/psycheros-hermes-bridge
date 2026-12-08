@@ -152,6 +152,18 @@ Deno.test("plugin: start action runs a keyed bridge run end-to-end (auth header 
 
     // The bridge session the conversation got bound to is caller-shaped.
     assertStringIncludes(JSON.stringify(sessionCreateBody), "bridge-conv-1-");
+    // ...and its title is per-conversation: titles are UNIQUE per profile
+    // (hermes_state_titles.py:144-179), so a fixed title broke the second
+    // conversation with 400 invalid_title. The discriminator in the title
+    // IS the session id's tail hash (collision-safety property).
+    const createdBody = sessionCreateBody as { session_id: string; title: string };
+    assertStringIncludes(createdBody.title, "bridge working session (");
+    assertEquals(
+      createdBody.title,
+      `bridge working session (${
+        createdBody.session_id.slice(createdBody.session_id.lastIndexOf("-") + 1)
+      })`,
+    );
 
     // Durable state: the ledger reconciles the settled run after a restart cycle.
     const status = await tool.execute({ action: "status" }, EXEC_CTX);
@@ -163,6 +175,71 @@ Deno.test("plugin: start action runs a keyed bridge run end-to-end (auth header 
 
     assertEquals(sawKeyHeader, 1);
     assert(sawAuth >= 5); // capabilities + session + submit + events + poll(s)
+  } finally {
+    await bridgePlugin.stop();
+    stub.close();
+  }
+});
+
+Deno.test("plugin: a second conversation binds its OWN session with its OWN title (unique-title contract)", async () => {
+  // Verified contract: session titles are UNIQUE per profile — a live second
+  // holder refuses create with 400 invalid_title (hermes_state_titles.py:
+  // 144-179, one rule shared by renames and API create; api_server.py:
+  // 2625-2641 undoes the insert), and the id conflict settles BEFORE the
+  // title check (api_server.py:2617). Titles therefore carry the same
+  // conversation discriminator as the session id: the only reachable title
+  // collision is also an id collision, absorbed by the 409-adopt path.
+  const creates: Array<{ session_id: string; title: string }> = [];
+  const stub = startStub((req, body) => {
+    const path = new URL(req.url).pathname;
+    if (req.method === "POST" && path === "/api/sessions") {
+      creates.push((body ?? {}) as { session_id: string; title: string });
+      return Response.json(SESSION_CREATE_201, { status: 201 });
+    }
+    if (req.method === "POST" && path === "/v1/runs") {
+      return Response.json(RUN_202, { status: 202 });
+    }
+    if (path === "/v1/capabilities") return Response.json(LIVE_CAPABILITIES);
+    if (path === "/v1/runs/run_aaaaaaaa/events") {
+      const frames = commentFrame("open") +
+        sseFrame(0, {
+          event: "run.completed",
+          run_id: "run_aaaaaaaa",
+          timestamp: 2,
+          seq: 0,
+          completed: true,
+        }) +
+        commentFrame("stream closed");
+      return sseResponse(chunked(frames));
+    }
+    if (path === "/v1/runs/run_aaaaaaaa") {
+      return Response.json(RUN_COMPLETED_STATUS);
+    }
+    return Response.json({ error: "unrouted" }, { status: 500 });
+  });
+  try {
+    await bridgePlugin.start(fakeServices({ env: configuredEnv(stub.url) }) as never);
+    const [tool] = bridgePlugin.tools as Array<{
+      execute: (
+        args: Record<string, unknown>,
+        ctx: { toolCallId: string; conversationId: string },
+      ) => Promise<{ content: string; isError?: boolean }>;
+    }>;
+    const ctxA = { toolCallId: "tc_a", conversationId: "conv-alpha-3131" };
+    const ctxB = { toolCallId: "tc_b", conversationId: "conv-beta-7373" };
+    const a = await tool.execute({ action: "start", task: "one" }, ctxA);
+    assertStringIncludes(a.content, "status: completed");
+    const b = await tool.execute({ action: "start", task: "two" }, ctxB);
+    assertStringIncludes(b.content, "status: completed");
+    assertEquals(creates.length, 2);
+    assertEquals(new Set(creates.map((c) => c.session_id)).size, 2);
+    assertEquals(new Set(creates.map((c) => c.title)).size, 2);
+    for (const c of creates) {
+      assertEquals(
+        c.title,
+        `bridge working session (${c.session_id.slice(c.session_id.lastIndexOf("-") + 1)})`,
+      );
+    }
   } finally {
     await bridgePlugin.stop();
     stub.close();

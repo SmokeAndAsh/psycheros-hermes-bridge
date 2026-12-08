@@ -123,6 +123,17 @@ async function persistBindings(): Promise<void> {
   await Deno.writeTextFile(`${statePath}/${STATE_FILE}`, payload);
 }
 
+/** Stable 32-bit conversation discriminator (8 hex chars) — the SAME value
+ * closes both the session id and its title, so a title collision implies an
+ * id collision and lands in the 409-adopt path (see ensureSession). */
+function hash8For(conversationId: string): string {
+  let hash = 0;
+  for (let i = 0; i < conversationId.length; i++) {
+    hash = (hash * 131 + conversationId.charCodeAt(i)) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0").slice(0, 8);
+}
+
 /** Deterministic, session-id-safe name for a conversation. */
 function sessionIdFor(conversationId: string): string {
   const slug = conversationId
@@ -130,11 +141,7 @@ function sessionIdFor(conversationId: string): string {
     .replace(/[^a-z0-9_-]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 24) || "conv";
-  let hash = 0;
-  for (let i = 0; i < conversationId.length; i++) {
-    hash = (hash * 131 + conversationId.charCodeAt(i)) >>> 0;
-  }
-  return `bridge-${slug}-${hash.toString(16).padStart(8, "0").slice(0, 8)}`;
+  return `bridge-${slug}-${hash8For(conversationId)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -281,10 +288,21 @@ async function ensureSession(
 
   const sessionId = sessionIdFor(conversationId);
   try {
-    await client!.createSession({ id: sessionId, title: "bridge working session" });
+    // Session titles are UNIQUE per profile: a live second holder refuses with
+    // 400 invalid_title (hermes_state_titles.py:144-179 — one rule shared by
+    // renames and the API's create-with-title; api_server.py:2625-2641 undoes
+    // the insert). The id conflict settles BEFORE the title check
+    // (api_server.py:2617), so the title carries the same conversation
+    // discriminator as the id: a title collision implies an id collision,
+    // which the 409-adopt below absorbs.
+    await client!.createSession({
+      id: sessionId,
+      title: `bridge working session (${hash8For(conversationId)})`,
+    });
   } catch (err) {
     // 409 = the id already exists (live row or retired-id fence): adopt it.
-    // Everything else is a real refusal.
+    // Everything else — 400 invalid_title included — is a real refusal and
+    // surfaces to the operator.
     if (!(err instanceof HermesApiError) || err.status !== 409) throw err;
   }
   bindings.set(conversationId, { sessionId });
