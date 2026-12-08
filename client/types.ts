@@ -148,6 +148,62 @@ export interface SessionCreateRequest {
 }
 
 // ---------------------------------------------------------------------------
+// Read surface: session list + transcript (pinned 2026-12-07 for Phase 3.5)
+// ---------------------------------------------------------------------------
+
+/** GET /api/sessions row — pinned: api_server.py:2440-2472 (_session_response
+ * safe_keys; pinned/archived/hidden coerced to real booleans). Only verified
+ * fields are named; the rest rides the loose index signature. */
+export interface SessionRow {
+  id: string;
+  title?: string | null;
+  source?: string;
+  preview?: string | null;
+  last_active?: string | number;
+  message_count?: number;
+  tool_call_count?: number;
+  pinned?: boolean;
+  archived?: boolean;
+  hidden?: boolean;
+  ended_at?: string | number | null;
+  end_reason?: string | null;
+  [key: string]: unknown;
+}
+
+/** GET /api/sessions body — pinned: api_server.py:2569-2571. */
+export interface SessionListResponse {
+  object: "list";
+  data: SessionRow[];
+  limit: number;
+  offset: number;
+  has_more: boolean;
+}
+
+/** GET /api/sessions/{id}/messages row — pinned: api_server.py:2474-2481
+ * (_message_response safe_keys). `content` is a string OR a typed-part array
+ * (server normalizes chat content); render defensively, never assume string. */
+export interface MessageRow {
+  id?: string;
+  session_id?: string;
+  role?: string;
+  content?: unknown;
+  timestamp?: string | number;
+  tool_name?: string;
+  display_kind?: string;
+  [key: string]: unknown;
+}
+
+/** GET /api/sessions/{id}/messages body — pinned: api_server.py:2730-2763
+ * (page <= 500; order oldest|latest, default page = latest 500; stale session
+ * ids resolve to the compression-lineage tip server-side; ancestors included). */
+export interface MessagesListResponse {
+  object: "list";
+  session_id: string;
+  data: MessageRow[];
+  pagination: { limit: number; offset: number; order: string; returned: number };
+}
+
+// ---------------------------------------------------------------------------
 // /v1/runs SSE event catalog (api_server_runs.py:140-145, 1067-1192, 1256-1346)
 // ---------------------------------------------------------------------------
 

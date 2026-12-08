@@ -12,9 +12,11 @@ import {
   chunked,
   commentFrame,
   LIVE_CAPABILITIES,
+  MESSAGES_PAGE,
   RUN_202,
   RUN_COMPLETED_STATUS,
   SESSION_CREATE_201,
+  SESSIONS_LIST,
   sseFrame,
   sseResponse,
 } from "./fixtures.ts";
@@ -311,5 +313,67 @@ Deno.test("plugin: unconfigured bridges answer honestly instead of throwing", as
     assertStringIncludes(out.content, "my operator");
   } finally {
     await bridgePlugin.stop();
+  }
+});
+
+Deno.test("plugin: list renders readable conversations; transcript windows them (read-only)", async () => {
+  let sawListAuth = false;
+  let sawMessagesAuth = false;
+  const stub = startStub((req) => {
+    const url = new URL(req.url);
+    if (req.method === "GET" && url.pathname === "/api/sessions") {
+      if (req.headers.get("Authorization")) sawListAuth = true;
+      return Response.json(SESSIONS_LIST);
+    }
+    if (req.method === "GET" && url.pathname === "/api/sessions/sess_real/messages") {
+      if (req.headers.get("Authorization")) sawMessagesAuth = true;
+      assertEquals(url.searchParams.get("offset"), "0");
+      assertEquals(url.searchParams.get("limit"), "2");
+      assertEquals(url.searchParams.get("order"), "oldest");
+      return Response.json(MESSAGES_PAGE);
+    }
+    return Response.json({ error: "unrouted" }, { status: 500 });
+  });
+  try {
+    await bridgePlugin.start(fakeServices({ env: configuredEnv(stub.url) }) as never);
+    const [tool] = bridgePlugin.tools as Array<{
+      execute: (
+        args: Record<string, unknown>,
+        ctx: typeof EXEC_CTX,
+      ) => Promise<{ content: string; isError?: boolean }>;
+    }>;
+
+    // list: readable rows, not a raw JSON dump
+    const listed = await tool.execute({ action: "list" }, EXEC_CTX);
+    assertStringIncludes(listed.content, "recent conversations");
+    assertStringIncludes(listed.content, "- the real one [sess_real]");
+    assertStringIncludes(listed.content, "pinned");
+    assertStringIncludes(listed.content, "- bridge working session [sess_bridge]");
+    assert(!listed.content.startsWith("{"));
+
+    // transcript: windowed, indexed, with a next-window pointer
+    const page = await tool.execute(
+      { action: "transcript", sessionId: "sess_real", from: 0, count: 2 },
+      EXEC_CTX,
+    );
+    assertStringIncludes(page.content, "resolved: sess_real");
+    assertStringIncludes(page.content, "[0] user: are you awake?");
+    assertStringIncludes(page.content, "[1] assistant: barely. coffee first.");
+    assertStringIncludes(page.content, "next window: action=transcript sessionId=sess_real from=2");
+
+    // both read calls rode the bearer
+    assert(sawListAuth);
+    assert(sawMessagesAuth);
+
+    // no sessionId and no bound session: honest refusal — reading never CREATES
+    const unbound = await tool.execute(
+      { action: "transcript" },
+      { toolCallId: "tc_9", conversationId: "conv-nowhere" },
+    );
+    assertEquals(unbound.isError, true);
+    assertStringIncludes(unbound.content, "needs a sessionId");
+  } finally {
+    await bridgePlugin.stop();
+    stub.close();
   }
 });

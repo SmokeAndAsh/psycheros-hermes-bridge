@@ -41,11 +41,13 @@ import {
   canonicalAuthority,
   type Capabilities,
   isTerminalRunEvent,
+  type MessagesListResponse,
   type RunAdmission,
   type RunAdmissionBody,
   type RunEvent,
   type RunStatusObject,
   type SessionCreateRequest,
+  type SessionListResponse,
   type SessionPatch,
   type SessionResponse,
 } from "./types.ts";
@@ -122,10 +124,16 @@ export interface ListSessionsParams {
   source?: string;
 }
 
-/** GET /api/sessions/{id}/messages options (docs; include_compacted / inline_images). */
+/** GET /api/sessions/{id}/messages options — pinned from api_server.py:2730-2763:
+ * limit <= 500 (omitted = the server's 500-message default page), offset >= 0,
+ * order oldest|latest (omitted + no limit = latest page). Stale/compression-
+ * rotated ids resolve to the lineage tip server-side; ancestors always on. */
 export interface GetMessagesOptions {
   includeCompacted?: boolean;
   inlineImages?: boolean;
+  limit?: number;
+  offset?: number;
+  order?: "oldest" | "latest";
 }
 
 export class HermesApiClient {
@@ -228,9 +236,10 @@ export class HermesApiClient {
     return await this.#json<SessionResponse>("POST", "/api/sessions", { body });
   }
 
-  /** Paginated session list; response shape NOT yet enumerated from source —
-   * deliberately returned loose. */
-  async listSessions(params: ListSessionsParams = {}): Promise<Record<string, unknown>> {
+  /** Paginated session list — body pinned: api_server.py:2569-2571 (object/list
+   * + data rows projected via _session_response:2440-2472). Hidden rows stay
+   * hidden without an exact-title filter (api_server.py:2529-2533). */
+  async listSessions(params: ListSessionsParams = {}): Promise<SessionListResponse> {
     const q = new URLSearchParams();
     if (params.limit !== undefined) q.set("limit", String(params.limit));
     if (params.offset !== undefined) q.set("offset", String(params.offset));
@@ -276,10 +285,11 @@ export class HermesApiClient {
     return await this.#json("DELETE", `/api/sessions/${encodeURIComponent(sessionId)}`);
   }
 
+  /** Session transcript page — body pinned: api_server.py:2730-2763. */
   async getMessages(
     sessionId: string,
     opts: GetMessagesOptions = {},
-  ): Promise<Record<string, unknown>> {
+  ): Promise<MessagesListResponse> {
     const q = new URLSearchParams();
     if (opts.includeCompacted !== undefined) {
       q.set("include_compacted", opts.includeCompacted ? "true" : "false");
@@ -287,6 +297,9 @@ export class HermesApiClient {
     if (opts.inlineImages !== undefined) {
       q.set("inline_images", opts.inlineImages ? "true" : "false");
     }
+    if (opts.limit !== undefined) q.set("limit", String(opts.limit));
+    if (opts.offset !== undefined) q.set("offset", String(opts.offset));
+    if (opts.order !== undefined) q.set("order", opts.order);
     const qs = q.toString();
     return await this.#json(
       "GET",

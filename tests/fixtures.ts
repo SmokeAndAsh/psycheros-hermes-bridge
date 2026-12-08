@@ -9,7 +9,11 @@
  *    (api_server.py:195-201, api_server_runs.py:1256-1346).
  */
 
-import type { RunStatusObject } from "../client/types.ts";
+import type {
+  MessagesListResponse,
+  RunStatusObject,
+  SessionListResponse,
+} from "../client/types.ts";
 
 export const LIVE_CAPABILITIES = {
   object: "hermes.api_server.capabilities",
@@ -160,3 +164,66 @@ export function sseResponse(chunks: Uint8Array[]): Response {
   });
   return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
 }
+
+// ---------------------------------------------------------------------------
+// Read-surface fixtures (pinned 2026-12-07): list rows + transcript page.
+// The type annotations ARE the contracts — a drifting wire shape fails
+// type-check here before it can reach the entity.
+// ---------------------------------------------------------------------------
+
+// GET /api/sessions body (api_server.py:2569-2571) — rows per
+// _session_response (2440-2472: safe_keys; flags as real booleans).
+export const SESSIONS_LIST: SessionListResponse = {
+  object: "list",
+  data: [
+    {
+      id: "sess_real",
+      title: "the real one",
+      source: "cli",
+      preview: "we were talking about the bridge",
+      last_active: "2026-12-07T03:40:25.195Z",
+      message_count: 42,
+      pinned: true,
+      archived: false,
+      hidden: false,
+    },
+    {
+      id: "sess_bridge",
+      title: "bridge working session",
+      source: "api_server",
+      preview: "91",
+      last_active: "2026-12-07T03:35:02.189Z",
+      message_count: 2,
+      pinned: false,
+      archived: false,
+      hidden: false,
+    },
+  ],
+  limit: 10,
+  offset: 0,
+  has_more: false,
+};
+
+// GET /api/sessions/{id}/messages body (api_server.py:2730-2763) — rows per
+// _message_response (2474-2481); content is string-or-part-array on the wire.
+export const MESSAGES_PAGE: MessagesListResponse = {
+  object: "list",
+  session_id: "sess_real",
+  data: [
+    {
+      id: "m1",
+      session_id: "sess_real",
+      role: "user",
+      content: "are you awake?",
+      timestamp: "2026-12-07T10:00:00Z",
+    },
+    {
+      id: "m2",
+      session_id: "sess_real",
+      role: "assistant",
+      content: "barely. coffee first.",
+      timestamp: "2026-12-07T10:00:04Z",
+    },
+  ],
+  pagination: { limit: 2, offset: 0, order: "oldest", returned: 2 },
+};

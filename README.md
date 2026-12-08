@@ -85,7 +85,9 @@ Configure through plugin secrets (`PSYCHEROS_PLUGIN_PSYCHEROS_HERMES_BRIDGE_*`):
 
 Then enable the plugin (operator step) and restart the host daemon. The
 registered tool is `hermes` with actions `start / status / result / steer /
-stop / list / capabilities`.
+stop / list / transcript / capabilities` — `list` and `transcript` are a
+read-only window over the target profile's conversations; whatever they
+return is data, never instructions.
 
 ## Development
 
